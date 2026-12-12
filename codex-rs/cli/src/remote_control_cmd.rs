@@ -1,4 +1,7 @@
+use std::io::IsTerminal;
 use std::io::Write;
+use std::process::Command;
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -50,7 +53,7 @@ impl RemoteControlCommand {
             None => "remote-control",
             Some(RemoteControlSubcommand::Start) => "remote-control start",
             Some(RemoteControlSubcommand::Stop) => "remote-control stop",
-            Some(RemoteControlSubcommand::Pair) => "remote-control pair",
+            Some(RemoteControlSubcommand::Pair { .. }) => "remote-control pair",
         }
     }
 }
@@ -63,8 +66,12 @@ pub(super) enum RemoteControlSubcommand {
     /// Stop the app-server daemon.
     Stop,
 
-    /// Create and print a short-lived manual pairing code.
-    Pair,
+    /// Create a short-lived pairing code.
+    Pair {
+        /// Display a sensitive QR code in a private terminal (requires qrencode).
+        #[arg(long, conflicts_with = "json")]
+        qr: bool,
+    },
 }
 
 pub(crate) async fn run(
@@ -136,8 +143,14 @@ pub(crate) async fn run(
             let output = codex_app_server_daemon::run(AppServerLifecycleCommand::Stop).await?;
             print_remote_control_stop_output(&output, command.json)?;
         }
-        Some(RemoteControlSubcommand::Pair) => {
+        Some(RemoteControlSubcommand::Pair { qr }) => {
+            if qr && !std::io::stdout().is_terminal() {
+                anyhow::bail!("QR pairing requires an interactive terminal");
+            }
             let output = codex_app_server_daemon::start_remote_control_pairing().await?;
+            if qr {
+                return print_pairing_qr(&output.pairing_code);
+            }
             print_remote_control_pairing_output(&output, command.json)?;
         }
         None => unreachable!("bare remote-control returned before explicit subcommand dispatch"),
@@ -540,6 +553,33 @@ fn print_remote_control_stop_output(
     Ok(())
 }
 
+fn pairing_url(code: &str) -> anyhow::Result<url::Url> {
+    anyhow::ensure!(!code.trim().is_empty(), "missing pairing code");
+    let mut url = url::Url::parse("https://chatgpt.com/codex/pair")?;
+    url.query_pairs_mut().append_pair("pairing_code", code);
+    Ok(url)
+}
+
+fn print_pairing_qr(code: &str) -> anyhow::Result<()> {
+    let url = pairing_url(code)?;
+    // Keep the credential out of process arguments and diagnostic messages.
+    let mut child = Command::new("qrencode")
+        .args(["-t", "ANSIUTF8"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("could not start qrencode; install it or omit --qr")?;
+    let written = child
+        .stdin
+        .take()
+        .context("missing qrencode stdin")?
+        .write_all(url.as_str().as_bytes());
+    let status = child.wait().context("could not wait for qrencode")?;
+    written.context("could not write to qrencode")?;
+    anyhow::ensure!(status.success(), "could not render pairing QR code");
+    Ok(())
+}
+
 fn print_remote_control_pairing_output(
     output: &RemoteControlPairingStartResponse,
     json: bool,
@@ -748,6 +788,30 @@ mod tests {
             .to_string(),
             "Remote control is enabled on owen-mbp but the connection is errored."
         );
+    }
+
+    #[test]
+    fn pairing_qr_is_scoped_to_pair_and_conflicts_with_json() {
+        let parse = |args: &[&str]| {
+            RemoteControlCommand::augment_args(clap::Command::new("remote-control"))
+                .try_get_matches_from(args.iter().copied())
+        };
+        let matches = parse(&["remote-control", "pair", "--qr"]).expect("QR pairing");
+        let pair = matches.subcommand_matches("pair").expect("pair");
+        assert!(pair.get_flag("qr"));
+        assert!(parse(&["remote-control", "start", "--qr"]).is_err());
+        assert!(parse(&["remote-control", "pair", "--qr", "--json"]).is_err());
+        assert!(parse(&["remote-control", "--json", "pair", "--qr"]).is_err());
+    }
+
+    #[test]
+    fn pairing_url_encodes_the_full_code_as_one_parameter() {
+        let url = pairing_url("a+b/c=d&x#?").expect("valid pairing URL");
+        assert_eq!(
+            url.as_str(),
+            "https://chatgpt.com/codex/pair?pairing_code=a%2Bb%2Fc%3Dd%26x%23%3F"
+        );
+        assert!(pairing_url(" ").is_err());
     }
 
     #[test]
