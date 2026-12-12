@@ -48,6 +48,14 @@ pub(crate) struct RemoteControlCommand {
 }
 
 impl RemoteControlCommand {
+    fn validate(&self) -> anyhow::Result<()> {
+        let qr = matches!(self.subcommand, Some(RemoteControlSubcommand::Pair { qr: true }));
+        if self.json && qr {
+            anyhow::bail!("--qr cannot be combined with --json");
+        }
+        Ok(())
+    }
+
     pub(crate) fn subcommand_name(&self) -> &'static str {
         match self.subcommand {
             None => "remote-control",
@@ -69,7 +77,7 @@ pub(super) enum RemoteControlSubcommand {
     /// Create a short-lived pairing code.
     Pair {
         /// Display a sensitive QR code in a private terminal (requires qrencode).
-        #[arg(long, conflicts_with = "json")]
+        #[arg(long)]
         qr: bool,
     },
 }
@@ -79,6 +87,7 @@ pub(crate) async fn run(
     arg0_paths: Arg0DispatchPaths,
     root_config_overrides: CliConfigOverrides,
 ) -> anyhow::Result<()> {
+    command.validate()?;
     if command.no_daemon && command.subcommand.is_some() {
         anyhow::bail!("`--no-daemon` cannot be used with a remote-control subcommand");
     }
@@ -792,13 +801,21 @@ mod tests {
 
     #[test]
     fn pairing_qr_is_scoped_to_pair_and_conflicts_with_json() {
-        let parse = |args: &[&str]| {
-            RemoteControlCommand::augment_args(clap::Command::new("remote-control"))
-                .try_get_matches_from(args.iter().copied())
+        use clap::FromArgMatches;
+
+        let parse = |args: &[&str]| -> anyhow::Result<RemoteControlCommand> {
+            let matches = RemoteControlCommand::augment_args(clap::Command::new("remote-control"))
+                .try_get_matches_from(args.iter().copied())?;
+            let command = RemoteControlCommand::from_arg_matches(&matches)?;
+            command.validate()?;
+            Ok(command)
         };
-        let matches = parse(&["remote-control", "pair", "--qr"]).expect("QR pairing");
-        let pair = matches.subcommand_matches("pair").expect("pair");
-        assert!(pair.get_flag("qr"));
+        let command = parse(&["remote-control", "pair", "--qr"]).expect("QR pairing");
+        assert!(matches!(
+            command.subcommand,
+            Some(RemoteControlSubcommand::Pair { qr: true })
+        ));
+        assert!(parse(&["remote-control", "--json", "pair"]).is_ok());
         assert!(parse(&["remote-control", "start", "--qr"]).is_err());
         assert!(parse(&["remote-control", "pair", "--qr", "--json"]).is_err());
         assert!(parse(&["remote-control", "--json", "pair", "--qr"]).is_err());
