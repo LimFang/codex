@@ -1,0 +1,36 @@
+name: Pairing QR
+on:
+  push:
+    branches: [feat/remote-control-qr]
+  pull_request:
+    paths: ['codex-rs/cli/src/remote_control_cmd.rs', '.github/workflows/pairing-qr.yml']
+permissions:
+  contents: read
+concurrency:
+  group: qr-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    if: github.repository == 'LimFang/codex'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: codex-rs
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libudev-dev libssl-dev libcap-dev qrencode clang cmake pkg-config
+      - run: cargo test --locked -p codex-cli --bin codex pairing
+      - run: cargo build --locked -p codex-cli --bin codex
+      - run: ./target/debug/codex remote-control pair --help | grep -F -- '--qr'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-linux-x86_64-qr
+          path: codex-rs/target/debug/codex
+          if-no-files-found: error
+          retention-days: 7
